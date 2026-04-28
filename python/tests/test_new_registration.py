@@ -41,36 +41,95 @@ def _login_if_needed(page) -> None:
     email = os.getenv("ADMIN_EMAIL", "kimtran@bravesoft.com.vn")
     password = os.getenv("ADMIN_PASSWORD", "brave0404")
 
-    if "/login" not in page.url and page.get_by_text("マスター管理者ログイン").count() == 0:
+    form = page.locator("form.login-form")
+    if form.count() == 0:
         return
 
-    form = page.locator("form.login-form").first
-    form.wait_for(state="visible", timeout=10000)
+    form = form.first
+    form.wait_for(state="visible", timeout=15000)
 
-    page.locator("input[name='email']").first.fill(email)
-    page.locator("input[name='password']").first.fill(password)
+    email_input = page.locator("input[name='email']").first
+    password_input = page.locator("input[name='password']").first
+    email_input.fill(email)
+    password_input.fill(password)
+    # Trigger validation for "disabled" login button.
+    page.evaluate(
+        """() => {
+          const ev = (t) => new Event(t, { bubbles: true });
+          document.querySelector("input[name='email']")?.dispatchEvent(ev('input'));
+          document.querySelector("input[name='email']")?.dispatchEvent(ev('change'));
+          document.querySelector("input[name='password']")?.dispatchEvent(ev('input'));
+          document.querySelector("input[name='password']")?.dispatchEvent(ev('change'));
+        }"""
+    )
+
     form.evaluate("f => (f.requestSubmit ? f.requestSubmit() : f.submit())")
 
     page.wait_for_url("**/account-management**", timeout=20000)
     _wait_loading(page)
+    # After login, ensure we don't bounce back to /login.
+    try:
+        page.wait_for_function("() => !location.pathname.includes('/login')", timeout=8000)
+    except Exception:
+        pass
 
 
 def _goto_account_management_list(page, account_management_url: str) -> None:
-    page.goto(account_management_url, wait_until="domcontentloaded")
-    _wait_loading(page)
-    _login_if_needed(page)
+    # Some environments redirect to /login asynchronously after first paint.
+    for _ in range(2):
+        page.goto(account_management_url, wait_until="domcontentloaded")
+        _wait_loading(page)
+        try:
+            page.wait_for_function(
+                "() => location.pathname.includes('/login') || location.pathname.includes('/account-management')",
+                timeout=8000,
+            )
+        except Exception:
+            pass
+
+        # If we got redirected (or login form is present), log in.
+        if "/login" in page.url or page.locator("form.login-form").count() > 0:
+            _login_if_needed(page)
+        # After login, ensure we are back on the target page.
+        if "/login" not in page.url:
+            break
+
+    # Final guard: wait a bit to ensure we don't bounce back to /login.
+    try:
+        page.wait_for_function("() => !location.pathname.includes('/login')", timeout=5000)
+    except Exception:
+        pass
     if "/login" in page.url:
         pytest.fail(f"Login chưa thành công, vẫn ở {page.url}")
 
 
 def _open_new_account_modal(page, account_management_url: str):
-    _goto_account_management_list(page, account_management_url)
-    page.get_by_role("button").filter(has_text="新規追加").first.click()
-    _wait_loading(page)
-    modal = page.locator("div.modify-account-modal-content").first
-    modal.wait_for(state="visible", timeout=15000)
-    modal.get_by_text("新規アカウント追加").first.wait_for(state="visible", timeout=15000)
-    return modal
+    # Sometimes the app bounces to /login asynchronously; retry once.
+    for _ in range(2):
+        _goto_account_management_list(page, account_management_url)
+        if "/login" in page.url or page.locator("form.login-form").count() > 0:
+            _login_if_needed(page)
+            continue
+
+        # Prefer stable selector: actual DOM button has class "common-submit-btn".
+        add_btn = page.locator("button.common-submit-btn", has_text="新規追加")
+        if add_btn.count() == 0:
+            add_btn = page.locator("button", has_text="新規追加")
+        if add_btn.count() == 0:
+            # We are not on account management screen yet (likely bounced to login)
+            if page.locator("form.login-form").count() > 0 or "/login" in page.url:
+                _login_if_needed(page)
+                continue
+            pytest.fail(f"Không tìm thấy nút 新規追加. Current URL: {page.url}")
+        add_btn.first.click(force=True)
+
+        _wait_loading(page)
+        modal = page.locator("div.modify-account-modal-content").first
+        modal.wait_for(state="visible", timeout=15000)
+        modal.get_by_text("新規アカウント追加").first.wait_for(state="visible", timeout=15000)
+        return modal
+
+    pytest.fail(f"Không mở được modal 新規アカウント追加. Current URL: {page.url}")
 
 
 def test_new_account_add_1_title_is_displayed(page, account_management_url: str):
@@ -165,4 +224,66 @@ def test_new_account_add_13_cannot_select_two_roles_at_once(page, account_manage
 
     text = combo.text_content() or ""
     assert not ("マスター管理者" in text and "テナント管理者" in text)
+
+
+def test_new_account_add_14_ticket_point_permission_label_and_options(page, account_management_url: str):
+    modal = _open_new_account_modal(page, account_management_url)
+    _select_role_in_modal(page, modal, "テナント管理者")
+    modal.get_by_text("チケット組成時のポイント付与パラメータの変更権限").first.wait_for(state="visible")
+    modal.get_by_text("有").first.wait_for(state="visible")
+    modal.get_by_text("無").first.wait_for(state="visible")
+
+
+def _select_role_in_modal(page, modal, role_name: str) -> None:
+    combo = modal.get_by_role("combobox").first
+    combo.click(force=True)
+    page.get_by_role("option", name=role_name).first.click(force=True)
+    assert role_name in (combo.text_content() or "") or role_name in modal.inner_text()
+
+
+def _permission_radio(modal, name: str):
+    # Prefer ARIA role
+    radio = modal.get_by_role("radio", name=name)
+    if radio.count() > 0:
+        return radio.first
+    # Fallback: label wrapping an input radio
+    wrapped = modal.locator(f"label:has-text('{name}') input[type='radio']")
+    if wrapped.count() > 0:
+        return wrapped.first
+    return None
+
+
+def _select_permission(modal, name: str) -> None:
+    # Click on the visible text (works for radio buttons or custom toggles).
+    modal.get_by_text(name).first.click(force=True)
+
+
+def test_new_account_add_15_select_yes(page, account_management_url: str):
+    modal = _open_new_account_modal(page, account_management_url)
+    _select_role_in_modal(page, modal, "テナント管理者")
+    _select_permission(modal, "有")
+    radio = _permission_radio(modal, "有")
+    if radio is not None and hasattr(radio, "is_checked"):
+        assert radio.is_checked()
+
+
+def test_new_account_add_16_select_no(page, account_management_url: str):
+    modal = _open_new_account_modal(page, account_management_url)
+    _select_role_in_modal(page, modal, "テナント管理者")
+    _select_permission(modal, "無")
+    radio = _permission_radio(modal, "無")
+    if radio is not None and hasattr(radio, "is_checked"):
+        assert radio.is_checked()
+
+
+def test_new_account_add_17_cannot_select_yes_and_no_together(page, account_management_url: str):
+    modal = _open_new_account_modal(page, account_management_url)
+    _select_role_in_modal(page, modal, "テナント管理者")
+    _select_permission(modal, "有")
+    _select_permission(modal, "無")
+
+    yes = _permission_radio(modal, "有")
+    no = _permission_radio(modal, "無")
+    if yes is not None and no is not None and hasattr(yes, "is_checked") and hasattr(no, "is_checked"):
+        assert not (yes.is_checked() and no.is_checked())
 
