@@ -1,0 +1,13 @@
+node_modules
+dist
+playwright-report
+test-results
+.env
+.auth
+.DS_Store
+
+# Python / Playwright (python)
+.venv
+__pycache__/
+python/artifacts/
+
