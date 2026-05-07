@@ -32,6 +32,10 @@ def page():
 
 def _wait_loading(page) -> None:
     page.wait_for_load_state("domcontentloaded")
+    try:
+        page.wait_for_load_state("networkidle", timeout=5000)
+    except Exception:
+        pass
     overlay = page.locator("div.loading-overlay")
     if overlay.count() > 0:
         overlay.first.wait_for(state="hidden", timeout=15000)
@@ -111,16 +115,31 @@ def _open_new_account_modal(page, account_management_url: str):
             _login_if_needed(page)
             continue
 
-        # Prefer stable selector: actual DOM button has class "common-submit-btn".
-        add_btn = page.locator("button.common-submit-btn", has_text="新規追加")
+        # Wait for account management screen to settle.
+        page.wait_for_function("() => location.pathname.includes('/account-management')", timeout=15000)
+
+        # Find "新規追加" button robustly (role/class can vary across environments).
+        add_btn = page.locator("button:has-text('新規追加')")
+        if add_btn.count() == 0:
+            add_btn = page.locator("button.common-submit-btn", has_text="新規追加")
         if add_btn.count() == 0:
             add_btn = page.locator("button", has_text="新規追加")
         if add_btn.count() == 0:
-            # We are not on account management screen yet (likely bounced to login)
+            # Fallback in case the UI uses shorter label.
+            add_btn = page.locator("button:has-text('追加')")
+
+        if add_btn.count() == 0:
+            # Most common real cause: not logged in / no permission / page still bounced to login.
             if page.locator("form.login-form").count() > 0 or "/login" in page.url:
                 _login_if_needed(page)
                 continue
-            pytest.fail(f"Không tìm thấy nút 新規追加. Current URL: {page.url}")
+            pytest.fail(
+                "Không tìm thấy nút 新規追加 trên màn アカウント管理. "
+                f"Current URL: {page.url}. "
+                "Có thể user không có quyền hoặc UI text khác."
+            )
+
+        add_btn.first.wait_for(state="visible", timeout=15000)
         add_btn.first.click(force=True)
 
         _wait_loading(page)
